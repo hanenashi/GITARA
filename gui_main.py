@@ -4,8 +4,49 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 
-from git_utils import BASE_DIR, run_git_command, find_git_repos, get_repo_summary
+from git_utils import (
+    BASE_DIR,
+    run_git_command,
+    find_git_repos,
+    get_repo_summary,
+    set_log_callback,
+)
 from github_api import load_github_token, save_github_token, github_create_repo
+
+
+# Default .gitignore template applied by GITARA
+DEFAULT_GITIGNORE_TEXT = """# GITARA default ignore rules
+
+# Python bytecode / caches
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Node / JS
+node_modules/
+dist/
+build/
+
+# IDE / editor configs
+.vscode/
+.idea/
+*.code-workspace
+
+# OS cruft
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs / temp
+*.log
+*.tmp
+"""
 
 
 class GitManagerGUI:
@@ -17,9 +58,15 @@ class GitManagerGUI:
 
         self.root.title("GITARA – Mini Git Manager")
         self.root.geometry("900x600")
+        self.root.minsize(800, 400)
+        self.root.resizable(True, True)
 
         self.create_menu()
         self.create_widgets()
+
+        # Hook console logger
+        set_log_callback(self.append_log)
+
         self.refresh_repo_list()
 
     # ----- menu -----
@@ -41,17 +88,30 @@ class GitManagerGUI:
             label="Create GitHub repo for selected...",
             command=self.create_github_repo_for_selected
         )
+        settings_menu.add_separator()
+        settings_menu.add_command(
+            label="Apply default .gitignore to selected...",
+            command=self.apply_default_gitignore
+        )
         menubar.add_cascade(label="Settings", menu=settings_menu)
 
         self.root.config(menu=menubar)
 
     # ----- layout -----
     def create_widgets(self):
-        main = ttk.Frame(self.root)
-        main.pack(fill=tk.BOTH, expand=True)
+        outer = ttk.Frame(self.root)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        # Top: existing UI (repos + summary)
+        top = ttk.Frame(outer)
+        top.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        # Bottom: console
+        bottom = ttk.Frame(outer)
+        bottom.pack(side=tk.BOTTOM, fill=tk.X)
 
         # Left: repo list
-        left = ttk.Frame(main, width=250)
+        left = ttk.Frame(top, width=250)
         left.pack(side=tk.LEFT, fill=tk.Y)
         left.pack_propagate(False)
 
@@ -71,7 +131,7 @@ class GitManagerGUI:
         self.base_label.pack(fill=tk.X, padx=4, pady=(0, 4))
 
         # Right: info + buttons
-        right = ttk.Frame(main)
+        right = ttk.Frame(top)
         right.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
 
         # Buttons row
@@ -101,12 +161,80 @@ class GitManagerGUI:
         self.summary_text = tk.Text(right, wrap=tk.NONE, state=tk.DISABLED)
         self.summary_text.pack(fill=tk.BOTH, expand=True, padx=4, pady=(0, 4))
 
-        # Scrollbars
+        # Scrollbars for summary
         yscroll = ttk.Scrollbar(self.summary_text, orient=tk.VERTICAL, command=self.summary_text.yview)
         xscroll = ttk.Scrollbar(self.summary_text, orient=tk.HORIZONTAL, command=self.summary_text.xview)
         self.summary_text.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
         yscroll.pack(side=tk.RIGHT, fill=tk.Y)
         xscroll.pack(side=tk.BOTTOM, fill=tk.X)
+
+        # Console at bottom
+        self.create_console(bottom)
+
+    def create_console(self, parent):
+        label_frame = ttk.Frame(parent)
+        label_frame.pack(fill=tk.X, padx=4, pady=(4, 0))
+
+        ttk.Label(label_frame, text="Console (git output & commands)").pack(side=tk.LEFT)
+
+        clear_btn = ttk.Button(label_frame, text="Clear", command=self.clear_console)
+        clear_btn.pack(side=tk.RIGHT)
+
+        text_frame = ttk.Frame(parent)
+        text_frame.pack(fill=tk.BOTH, expand=True, padx=4, pady=(0, 2))
+
+        self.console_text = tk.Text(text_frame, height=8, wrap=tk.NONE, state=tk.DISABLED)
+        self.console_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        yscroll = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self.console_text.yview)
+        self.console_text.configure(yscrollcommand=yscroll.set)
+        yscroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        entry_frame = ttk.Frame(parent)
+        entry_frame.pack(fill=tk.X, padx=4, pady=(0, 4))
+
+        ttk.Label(entry_frame, text="git> ").pack(side=tk.LEFT)
+        self.console_entry = ttk.Entry(entry_frame)
+        self.console_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.console_entry.bind("<Return>", self.run_console_command)
+
+        run_btn = ttk.Button(entry_frame, text="Run", command=self.run_console_command)
+        run_btn.pack(side=tk.LEFT, padx=(4, 0))
+
+    # ----- console helpers -----
+    def append_log(self, text):
+        self.console_text.config(state=tk.NORMAL)
+        self.console_text.insert(tk.END, text + "\n")
+        self.console_text.see(tk.END)
+        self.console_text.config(state=tk.DISABLED)
+
+    def clear_console(self):
+        self.console_text.config(state=tk.NORMAL)
+        self.console_text.delete("1.0", tk.END)
+        self.console_text.config(state=tk.DISABLED)
+
+    def run_console_command(self, event=None):
+        cmd = self.console_entry.get().strip()
+        if not cmd:
+            return
+        name, path = self.get_selected_repo()
+        if not path:
+            messagebox.showwarning("No repo", "Select a repository first.")
+            return
+
+        self.console_entry.delete(0, tk.END)
+
+        # Allow "git status" or just "status"
+        if cmd.startswith("git "):
+            cmd = cmd[4:]
+        args = cmd.split()
+        if not args:
+            return
+
+        ok, out, err = run_git_command(path, args)
+        status = "OK" if ok else "FAIL"
+        self.append_log(f"[{status}] command finished")
+        self.on_repo_select()
 
     # ----- base dir & repo list -----
     def change_base_dir(self):
@@ -191,6 +319,50 @@ class GitManagerGUI:
         save_github_token(token)
         messagebox.showinfo("GitHub token", "Token saved for future GITARA runs.")
 
+    def apply_default_gitignore(self):
+        name, path = self.get_selected_repo()
+        if not path:
+            messagebox.showwarning("No repo", "Select a repository first.")
+            return
+
+        gitignore_path = os.path.join(path, ".gitignore")
+        template_lines = DEFAULT_GITIGNORE_TEXT.splitlines()
+
+        created = False
+        if os.path.exists(gitignore_path):
+            try:
+                with open(gitignore_path, "r", encoding="utf-8") as f:
+                    existing_lines = f.read().splitlines()
+            except Exception as e:
+                messagebox.showerror("Read error", f"Could not read .gitignore:\n{e}")
+                return
+
+            new_lines = existing_lines[:]
+            for line in template_lines:
+                # Keep blank lines but avoid duplicates; skip if already present
+                if line and line in existing_lines:
+                    continue
+                if not new_lines or new_lines[-1] != line:
+                    new_lines.append(line)
+            text = "\n".join(new_lines) + "\n"
+        else:
+            text = DEFAULT_GITIGNORE_TEXT
+            created = True
+
+        try:
+            with open(gitignore_path, "w", encoding="utf-8") as f:
+                f.write(text)
+        except Exception as e:
+            messagebox.showerror("Write error", f"Could not write .gitignore:\n{e}")
+            return
+
+        # Stage .gitignore so it's ready to commit
+        run_git_command(path, ["add", ".gitignore"])
+        self.on_repo_select()
+
+        msg = "created" if created else "updated"
+        messagebox.showinfo(".gitignore", f"Default .gitignore {msg} in:\n{gitignore_path}")
+
     def create_github_repo_for_selected(self):
         name, path = self.get_selected_repo()
         if not path:
@@ -267,7 +439,7 @@ class GitManagerGUI:
             )
             return
 
-        # Push branch
+        # Push branch with upstream
         ok_push, out_push, err_push = run_git_command(path, ["push", "-u", "origin", branch])
         self.on_repo_select()
 
@@ -303,7 +475,19 @@ class GitManagerGUI:
         if not path:
             messagebox.showwarning("No repo", "Select a repository first.")
             return
-        ok, out, err = run_git_command(path, ["push"])
+
+        # Check if upstream exists
+        ok_up, _, _ = run_git_command(path, ["rev-parse", "--abbrev-ref", "@{upstream}"])
+        if ok_up:
+            args = ["push"]
+        else:
+            # No upstream: set it with -u origin <branch>
+            ok_branch, branch, _ = run_git_command(path, ["rev-parse", "--abbrev-ref", "HEAD"])
+            if not ok_branch or not branch:
+                branch = "master"
+            args = ["push", "-u", "origin", branch]
+
+        ok, out, err = run_git_command(path, args)
         self.on_repo_select()
         if ok:
             messagebox.showinfo("Push", out or "Push successful.")

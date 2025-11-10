@@ -5,11 +5,37 @@ import subprocess
 # Default base folder for your repos
 BASE_DIR = r"C:\GIT"
 
+# Optional callback for logging git commands/output
+_log_callback = None
+
+
+def set_log_callback(cb):
+    """
+    Register a function that receives log lines (strings).
+    Used by the GUI console.
+    """
+    global _log_callback
+    _log_callback = cb
+
+
+def _log(line: str):
+    global _log_callback
+    if _log_callback is not None:
+        try:
+            _log_callback(line)
+        except Exception:
+            # Don't let logging kill git calls
+            pass
+
 
 def run_git_command(repo_path, args):
     """
     Run a git command in the given repo (or folder) and return (ok, stdout, stderr).
+    Also logs command and output via the optional log callback.
     """
+    cmd_str = "git " + " ".join(args)
+    _log(f"$ {cmd_str}")
+
     try:
         result = subprocess.run(
             ["git"] + args,
@@ -20,8 +46,19 @@ def run_git_command(repo_path, args):
             shell=False,
         )
         ok = (result.returncode == 0)
-        return ok, result.stdout.strip(), result.stderr.strip()
+
+        out = (result.stdout or "").strip()
+        err = (result.stderr or "").strip()
+
+        if out:
+            _log(out)
+        if err:
+            _log(err)
+
+        return ok, out, err
     except Exception as e:
+        msg = f"[git error] {e}"
+        _log(msg)
         return False, "", str(e)
 
 
